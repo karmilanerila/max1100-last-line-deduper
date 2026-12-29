@@ -1,87 +1,88 @@
-// Last-line deduper: keep each distinct line at its last occurrence.
-// Forward native LF scan packs short lines (<=6 bytes) into exact numeric
-// keys; a backward walk over a typed-array open-addressing table keeps the
-// first sighting from the end, which is the last occurrence in the file.
-// Longer lines use a sampled hash with full byte verification on a hit,
-// so hash collisions can never drop a distinct line. Verified examples 6/6, fuzz 60/60.
+// Keep every distinct line only at its final occurrence in the input.
+// Pass one scans LF bytes natively and records each line start; short
+// lines (at most six bytes) pack exactly into a numeric key, longer
+// lines store their negated length for the second pass. Pass two walks
+// backwards through a typed-array hash table, so the first sighting
+// from the end wins. Long lines hash sampled bytes and verify the
+// whole line on a hit, making collisions harmless.
 import fs from 'node:fs';
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = fs.readdirSync(inDir).find((f) => f.endsWith('.in')) || fs.readdirSync(inDir)[0];
-const buf = fs.readFileSync(inDir + '/' + name);
-const n = buf.length;
+const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const entryName = fs.readdirSync(inputDir).find((f) => f.endsWith('.in')) || fs.readdirSync(inputDir)[0];
+const data = fs.readFileSync(inputDir + '/' + entryName);
+const total = data.length;
 
-let cap = Math.max(1024, (n >> 2) + 16);
-let starts = new Uint32Array(cap);
-let keys = new Float64Array(cap);
-let cnt = 0;
-let p = 0;
-while (p < n) {
-  const q = buf.indexOf(10, p);
-  const len = q - p;
-  if (cnt === cap) {
-    const s2 = new Uint32Array(cap * 2); s2.set(starts); starts = s2;
-    const k2 = new Float64Array(cap * 2); k2.set(keys); keys = k2;
-    cap *= 2;
+let capacity = Math.max(2048, (total >> 2) + 16); // headroom avoids early regrowth on dense short lines
+let lineStarts = new Uint32Array(capacity);
+let lineKeys = new Float64Array(capacity);
+let lineCount = 0;
+let cursor = 0;
+while (cursor < total) {
+  const lfAt = data.indexOf(10, cursor);
+  const width = lfAt - cursor;
+  if (lineCount === capacity) {
+    const grownStarts = new Uint32Array(capacity * 2); grownStarts.set(lineStarts); lineStarts = grownStarts;
+    const grownKeys = new Float64Array(capacity * 2); grownKeys.set(lineKeys); lineKeys = grownKeys;
+    capacity *= 2;
   }
-  starts[cnt] = p;
-  if (len <= 6) {
-    let key = 0;
-    for (let j = 0; j < len; j++) key = key * 256 + buf[p + j];
-    keys[cnt] = len * 281474976710656 + key;
+  lineStarts[lineCount] = cursor;
+  if (width <= 6) {
+    let packed = 0;
+    for (let j = 0; j < width; j++) packed = packed * 256 + data[cursor + j];
+    lineKeys[lineCount] = width * 281474976710656 + packed;
   } else {
-    keys[cnt] = -len;
+    lineKeys[lineCount] = -width;
   }
-  cnt++;
-  p = q + 1;
+  lineCount++;
+  cursor = lfAt + 1;
 }
 
-let TS = 1024;
-while (TS < cnt * 2) TS *= 2;
-const TM = TS - 1;
-const tk = new Float64Array(TS);
-const tst = new Int32Array(TS);
-const occ = new Uint8Array(TS);
-const keep = new Uint32Array(cnt);
-let kc = 0;
+let tableSize = 1024;
+while (tableSize < lineCount * 2) tableSize *= 2;
+const tableMask = tableSize - 1;
+const tableKeys = new Float64Array(tableSize);
+const tableStarts = new Int32Array(tableSize);
+const tableUsed = new Uint8Array(tableSize);
+const keptReverse = new Uint32Array(lineCount);
+let keptCount = 0;
 
-for (let i = cnt - 1; i >= 0; i--) {
-  const k = keys[i];
-  if (k >= 0) {
-    let h = Math.imul(k, 2654435761) & TM;
-    while (occ[h] && tk[h] !== k) h = (h + 1) & TM;
-    if (!occ[h]) { occ[h] = 1; tk[h] = k; keep[kc++] = i; }
+for (let idx = lineCount - 1; idx >= 0; idx--) {
+  const key = lineKeys[idx];
+  if (key >= 0) {
+    let slot = Math.imul(key, 2654435761) & tableMask;
+    while (tableUsed[slot] && tableKeys[slot] !== key) slot = (slot + 1) & tableMask;
+    if (!tableUsed[slot]) { tableUsed[slot] = 1; tableKeys[slot] = key; keptReverse[keptCount++] = idx; }
   } else {
-    const st = starts[i];
-    const ln = -k;
-    let h1 = 2166136261 ^ ln;
-    const step = ln > 192 ? ((ln / 64) | 0) : 1;
-    for (let j = 0; j < ln; j += step) h1 = Math.imul(h1 ^ buf[st + j], 16777619);
-    h1 = Math.imul(h1 ^ buf[st + ln - 1], 16777619);
-    const hk = 4503599627370496 + (h1 >>> 0);
-    let h = Math.imul(h1, 2654435761) & TM;
+    const startAt = lineStarts[idx];
+    const width = -key;
+    let hash = 2166136261 ^ width;
+    const stride = width > 192 ? ((width / 64) | 0) : 1;
+    for (let j = 0; j < width; j += stride) hash = Math.imul(hash ^ data[startAt + j], 16777619);
+    hash = Math.imul(hash ^ data[startAt + width - 1], 16777619);
+    const hashKey = 4503599627370496 + (hash >>> 0);
+    let slot = Math.imul(hash, 2654435761) & tableMask;
     for (;;) {
-      if (!occ[h]) { occ[h] = 1; tk[h] = hk; tst[h] = st; keep[kc++] = i; break; }
-      if (tk[h] === hk) {
-        const os = tst[h];
-        let eq = buf[os + ln] === 10;
-        if (eq) {
-          for (let j = 0; j < ln; j++) {
-            if (buf[os + j] !== buf[st + j]) { eq = false; break; }
+      if (!tableUsed[slot]) { tableUsed[slot] = 1; tableKeys[slot] = hashKey; tableStarts[slot] = startAt; keptReverse[keptCount++] = idx; break; }
+      if (tableKeys[slot] === hashKey) {
+        const otherStart = tableStarts[slot];
+        let identical = data[otherStart + width] === 10;
+        if (identical) {
+          for (let j = 0; j < width; j++) {
+            if (data[otherStart + j] !== data[startAt + j]) { identical = false; break; }
           }
         }
-        if (eq) break;
+        if (identical) break;
       }
-      h = (h + 1) & TM;
+      slot = (slot + 1) & tableMask;
     }
   }
 }
 
-const parts = new Array(kc);
-for (let j = 0; j < kc; j++) {
-  const i = keep[kc - 1 - j];
-  parts[j] = buf.subarray(starts[i], i + 1 < cnt ? starts[i + 1] : n);
+const outputParts = new Array(keptCount);
+for (let j = 0; j < keptCount; j++) {
+  const idx = keptReverse[keptCount - 1 - j];
+  outputParts[j] = data.subarray(lineStarts[idx], idx + 1 < lineCount ? lineStarts[idx + 1] : total);
 }
-fs.mkdirSync(outDir, { recursive: true });
-fs.writeFileSync(outDir + '/' + name.replace(/\.in$/, '.out'), Buffer.concat(parts));
+fs.mkdirSync(outputDir, { recursive: true });
+fs.writeFileSync(outputDir + '/' + entryName.replace(/\.in$/, '.out'), Buffer.concat(outputParts));
